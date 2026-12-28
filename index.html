@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>深度分析（高精度・省メモリ）</title>
+<style>
+:root{color-scheme:light dark}
+body{margin:0 auto;max-width:900px;padding:16px;font:16px/1.6 system-ui,sans-serif}
+h1{font-size:1.3rem;margin:0}
+p,label{display:block;margin:10px 0}
+select,button,input{font:inherit;max-width:100%}
+button{padding:8px 18px}
+img{width:100%;height:auto;margin-top:12px}
+img:not([src]){display:none}
+</style>
+</head>
+<body>
+<h1>深度分析（高精度・省メモリ）</h1>
+<p id="status" role="status">ライブラリを読み込み中…</p>
+<label>画像 <input id="file" type="file" accept="image/*"></label>
+<label>精度
+  <select id="quality">
+    <option value="1">速い（1回）</option>
+    <option value="2" selected>高精度（4分割・10回）</option>
+    <option value="3">最高（9分割・20回）</option>
+  </select>
+</label>
+<label><input id="cpu" type="checkbox"> CPUで実行（落ちる・結果がおかしい場合）</label>
+<label><input id="inv" type="checkbox"> 白黒を反転</label>
+<button id="run">解析する</button> <button id="save" disabled>PNG保存</button>
+<img id="out" alt="深度マップ">
+<img id="src" alt="元画像">
+<script type="module">
+import { AutoModel, AutoProcessor, RawImage } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1';
+
+const $ = id => document.getElementById(id);
+const say = t => $('status').textContent = t;
+const ID = 'onnx-community/depth-anything-v2-small';
+const wait = () => new Promise(r => setTimeout(r, 60));
+let file, model, processor, loaded, gray, W, H, blob, done = 0, total = 0;
+
+const adapter = await navigator.gpu?.requestAdapter().catch(() => null);
+
+function canvas(w, h) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  return c;
+}
+const free = c => c.width = c.height = 0;
+
+async function load() {
+  const gpu = adapter && !$('cpu').checked;
+  const dtype = !gpu ? 'q8' : adapter.features.has('shader-f16') ? 'fp16' : 'fp32';
+  if (loaded === dtype) return;
+  await model?.dispose();
+  loaded = null;
+  processor = await AutoProcessor.from_pretrained(ID);
+  model = await AutoModel.from_pretrained(ID, {
+    device: gpu ? 'webgpu' : 'wasm', dtype,
+    progress_callback: p => {
+      if (p.status === 'progress' && p.file.endsWith('.onnx'))
+        say(`モデルを読み込み中 ${Math.round(p.progress)}%`);
+    }
+  });
+  loaded = dtype;
+}
+
+function resize(src, sw, sh, dw, dh) {
+  const out = new Float32Array(dw * dh);
+  for (let y = 0; y < dh; y++) {
+    const fy = Math.min(sh - 1, Math.max(0, (y + .5) * sh / dh - .5));
+    const y0 = fy | 0, y1 = Math.min(y0 + 1, sh - 1), ty = fy - y0;
+    for (let x = 0; x < dw; x++) {
+      const fx = Math.min(sw - 1, Math.max(0, (x + .5) * sw / dw - .5));
+      const x0 = fx | 0, x1 = Math.min(x0 + 1, sw - 1), tx = fx - x0;
+      const a = src[y0 * sw + x0] * (1 - tx) + src[y0 * sw + x1] * tx;
+      const b = src[y1 * sw + x0] * (1 - tx) + src[y1 * sw + x1] * tx;
+      out[y * dw + x] = a + (b - a) * ty;
+    }
+  }
+  return out;
+}
+
+async function infer(c) {
+  say(`解析中 ${++done}/${total}（画面を点けたままお待ちください）`);
+  await wait();
+  const rgba = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+  const inputs = await processor(new RawImage(rgba, c.width, c.height, 4).rgb());
+  const { predicted_depth } = await model({ pixel_values: inputs.pixel_values });
+  const [h, w] = predicted_depth.dims.slice(-2);
+  const data = resize(Float32Array.from(predicted_depth.data), w, h, c.width, c.height);
+  inputs.pixel_values.dispose();
+  predicted_depth.dispose();
+  return data;
+}
+
+// 左右反転した結果も平均して、ばらつきを抑える
+async function estimate(c, flip) {
+  const d = await infer(c);
+  if (!flip) return d;
+  const w = c.width, m = canvas(w, c.height), g = m.getContext('2d');
+  g.translate(w, 0); g.scale(-1, 1); g.drawImage(c, 0, 0);
+  const e = await infer(m);
+  free(m);
+  for (let i = 0; i < d.length; i++) {
+    const x = i % w;
+    d[i] = (d[i] + e[i - x + w - 1 - x]) / 2;
+  }
+  return d;
+}
+
+// 分割結果の細部を残し、大まかな前後関係は全体の結果に合わせる
+async function tiled(base, whole, n) {
+  const tw = Math.round(W / (n - (n - 1) / 3)), th = Math.round(H / (n - (n - 1) / 3));
+  const sum = new Float32Array(W * H), weight = new Float32Array(W * H);
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    const left = Math.round(i * (W - tw) / (n - 1)), top = Math.round(j * (H - th) / (n - 1));
+    const c = canvas(tw, th);
+    c.getContext('2d').drawImage(base, left, top, tw, th, 0, 0, tw, th);
+    const d = await estimate(c, true);
+    free(c);
+    let sd = 0, sg = 0, sdd = 0, sdg = 0;
+    for (let k = 0; k < d.length; k++) {
+      const g = whole[(top + (k / tw | 0)) * W + left + k % tw];
+      sd += d[k]; sg += g; sdd += d[k] * d[k]; sdg += d[k] * g;
+    }
+    const N = d.length, variance = sdd / N - (sd / N) ** 2;
+    const s = variance > 1e-12 ? Math.max(0, (sdg / N - sd * sg / N / N) / variance) : 0;
+    const t = (sg - s * sd) / N;
+    for (let y = 0; y < th; y++) for (let x = 0; x < tw; x++) {
+      const w = Math.min(1, 3 * (x + 1) / tw, 3 * (tw - x) / tw) * Math.min(1, 3 * (y + 1) / th, 3 * (th - y) / th);
+      const p = (top + y) * W + left + x;
+      sum[p] += w * (s * d[y * tw + x] + t);
+      weight[p] += w;
+    }
+  }
+  const diff = new Float32Array(W * H);
+  for (let p = 0; p < diff.length; p++) { sum[p] /= weight[p]; diff[p] = whole[p] - sum[p]; }
+  const r = Math.round(Math.max(W, H) / 32);
+  const pass = (src, dst, lines, len, lineStep, step) => {
+    for (let l = 0; l < lines; l++) {
+      const at = i => src[l * lineStep + Math.min(len - 1, Math.max(0, i)) * step];
+      let acc = 0;
+      for (let i = -r; i <= r; i++) acc += at(i);
+      for (let i = 0; i < len; i++) {
+        dst[l * lineStep + i * step] = acc / (2 * r + 1);
+        acc += at(i + r + 1) - at(i - r);
+      }
+    }
+  };
+  const tmp = new Float32Array(W * H);
+  pass(diff, tmp, H, W, W, 1);
+  pass(tmp, diff, W, H, 1, W);
+  for (let p = 0; p < sum.length; p++) sum[p] += diff[p];
+  return sum;
+}
+
+function draw() {
+  if (!gray) return;
+  const c = canvas(W, H), g = c.getContext('2d'), img = g.createImageData(W, H);
+  for (let i = 0; i < gray.length; i++) {
+    const v = $('inv').checked ? 255 - gray[i] : gray[i];
+    img.data.set([v, v, v, 255], i * 4);
+  }
+  g.putImageData(img, 0, 0);
+  c.toBlob(b => {
+    free(c);
+    URL.revokeObjectURL($('out').src);
+    blob = b;
+    $('out').src = URL.createObjectURL(b);
+    $('save').disabled = false;
+  });
+}
+
+$('file').onchange = e => {
+  file = e.target.files[0];
+  if (!file) return;
+  URL.revokeObjectURL($('src').src);
+  $('src').src = URL.createObjectURL(file);
+  say('「解析する」を押してください。');
+};
+
+$('run').onclick = async () => {
+  if (!file) return say('先に画像を選んでください。');
+  const controls = ['file', 'quality', 'cpu', 'run'];
+  controls.forEach(id => $(id).disabled = true);
+  try {
+    const start = performance.now();
+    await load();
+    const n = Number($('quality').value);
+    // 大きな写真は縮小してメモリを節約
+    const bmp = await createImageBitmap(file);
+    const k = Math.min(1, (n === 3 ? 2048 : 1536) / Math.max(bmp.width, bmp.height));
+    W = Math.round(bmp.width * k); H = Math.round(bmp.height * k);
+    const base = canvas(W, H);
+    base.getContext('2d').drawImage(bmp, 0, 0, W, H);
+    bmp.close();
+    done = 0;
+    total = n === 1 ? 1 : 2 * (n * n + 1);
+    let d = await estimate(base, n > 1);
+    if (n > 1) d = await tiled(base, d, n);
+    free(base);
+    let min = Infinity, max = -Infinity;
+    for (const v of d) { if (v < min) min = v; if (v > max) max = v; }
+    if (!(max > min)) throw new Error('計算結果が不正です。「CPUで実行」を試してください');
+    gray = Uint8Array.from(d, v => 255 * (v - min) / (max - min));
+    draw();
+    say(`完了：${W}×${H}、${Math.round((performance.now() - start) / 1000)}秒。白いほど手前です。`);
+  } catch (e) {
+    console.error(e);
+    say(`失敗しました：${e.message ?? e}`);
+  }
+  controls.forEach(id => $(id).disabled = false);
+};
+
+$('inv').onchange = draw;
+$('save').onclick = () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'depth.png';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+say('画像を選んでください。');
+</script>
+</body>
+</html>
